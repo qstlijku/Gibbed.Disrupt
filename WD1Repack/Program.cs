@@ -142,7 +142,7 @@ internal static class Program
                 dat.Write(data, 0, data.Length);
                 e[2] = ((uint)data.Length & 0x1FFFFFFF) | ((uint)(off & 7) << 29);
                 e[3] = (uint)(off >> 3);
-                if (n % 20000 == 0) Console.WriteLine($"  {name}: {n}/{count}");
+                if (n % 1000 == 0) Console.WriteLine($"  {name}: {n}/{count}");
             }
         }
 
