@@ -312,6 +312,13 @@ namespace Gibbed.Disrupt.ConvertBinaryObject
                         itemName = itemName.Replace('/', Path.DirectorySeparatorChar);
                         itemName = itemName.Replace('\\', Path.DirectorySeparatorChar);
                         itemName = itemName.Replace('"', '_').Replace(':', '_').Replace('*', '_').Replace('?', '_').Replace('<', '_').Replace('>', '_').Replace('|', '_');
+                        // Strip whitespace and trailing dots from each path segment — Windows silently
+                        // trims these from directory names, so the parent dir is created as "Foo"
+                        // but the file path references "Foo " (with trailing space), producing
+                        // "Could not find a part of the path" when the file is opened.
+                        itemName = string.Join(Path.DirectorySeparatorChar.ToString(),
+                                               itemName.Split(Path.DirectorySeparatorChar)
+                                                       .Select(s => s.Trim().TrimEnd('.')));
 
                         if (!itemNames.ContainsKey(itemName))
                         {
@@ -410,6 +417,13 @@ namespace Gibbed.Disrupt.ConvertBinaryObject
                         itemName = itemName.Replace('/', Path.DirectorySeparatorChar);
                         itemName = itemName.Replace('\\', Path.DirectorySeparatorChar);
                         itemName = itemName.Replace('"', '_').Replace(':', '_').Replace('*', '_').Replace('?', '_').Replace('<', '_').Replace('>', '_').Replace('|', '_');
+                        // Strip whitespace and trailing dots from each path segment — Windows silently
+                        // trims these from directory names, so the parent dir is created as "Foo"
+                        // but the file path references "Foo " (with trailing space), producing
+                        // "Could not find a part of the path" when the file is opened.
+                        itemName = string.Join(Path.DirectorySeparatorChar.ToString(),
+                                               itemName.Split(Path.DirectorySeparatorChar)
+                                                       .Select(s => s.Trim().TrimEnd('.')));
 
                         if (itemNames.ContainsKey(itemName) == false)
                         {
