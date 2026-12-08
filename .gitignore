@@ -16,3 +16,4 @@ bin/*.pdb
 /generic_refs_missing_schemas
 /scaffolded_schemas
 /scripts/__pycache__
+/WD1Repack/obj
