@@ -17,13 +17,22 @@ using XCompression;
 // (the original's layout, so an identical compressor gives a byte-identical .dat).
 // --compare reports how many stored entries match the original byte for byte.
 //
+// Hybrid packing (--overlay [DIR], normally with --mode raw): loose files under DIR, at their archive paths
+// (worlds\windy_city\generated\...; Gibbed unpack's __UNKNOWN\<type>\XXXXXXXX.ext names give the hash
+// directly), replace the entry with the same path hash in every source archive that holds it, keeping its
+// place in the .dat. Files no source archive holds are added to --new-into (default windy_city). Only
+// overlay files are compressed: XMemCompress with the replaced entry's settings, or for a new file the
+// archive's settings, stored uncompressed when that is not smaller (or when the replaced entry was).
+//
 // Usage (defaults = retail windy_city backup -> worlds\windy_city, both archives, xmem):
 //   WD1Repack.exe
 //   WD1Repack.exe --names windy_city_cache --dst DIR --tight --compare
+//   WD1Repack.exe --mode raw --overlay              hybrid, overlay = Downloads\wd1_overlay
 //   WD1Repack.exe --check <known unpacked file>     decoder self-test against windy_city
 internal static class Program
 {
     const string Worlds = @"C:\Program Files (x86)\Steam\steamapps\common\Watch_Dogs\data_win64\worlds";
+    const string DefaultOverlay = @"C:\Users\qstli\Downloads\wd1_overlay";
     const int Align = 16;
     const uint XMemMagic = 0x0FF512EE, XMemVersion = 0x01030000;
     static int Limit = int.MaxValue; // --limit N: stop after N compressed entries (quick test; output is partial)
@@ -32,7 +41,7 @@ internal static class Program
     {
         string src = Path.Combine(Worlds, "windy_cityo");
         string dst = Path.Combine(Worlds, "windy_city");
-        string mode = "xmem";
+        string mode = "xmem", overlayDir = null, newInto = "windy_city";
         bool tight = false, compare = false;
         var names = new List<string> { "windy_city", "windy_city_cache" };
         for (int i = 0; i < args.Length; i++)
@@ -44,6 +53,9 @@ internal static class Program
             else if (args[i] == "--compare") compare = true;
             else if (args[i] == "--limit") Limit = int.Parse(args[++i]);
             else if (args[i] == "--check") return Check(Path.Combine(src, "windy_city"), args[++i]);
+            else if (args[i] == "--overlay")
+                overlayDir = i + 1 < args.Length && !args[i + 1].StartsWith("--") ? args[++i] : DefaultOverlay;
+            else if (args[i] == "--new-into") newInto = args[++i];
             else if (args[i] == "--names")
             {
                 names.Clear();
@@ -57,12 +69,108 @@ internal static class Program
             Console.Error.WriteLine("--src and --dst must differ");
             return 1;
         }
+
+        Overlay overlay = null;
+        if (overlayDir != null)
+        {
+            if (!Directory.Exists(overlayDir)) { Console.Error.WriteLine($"overlay folder not found: {overlayDir}"); return 1; }
+            overlay = Overlay.Load(overlayDir, src);
+            if (overlay == null) return 1;
+            foreach (var g in overlay.Files.Values.SelectMany(f => f.Owners.Select(a => (f, a)))
+                                                  .Where(x => !names.Contains(x.a, StringComparer.OrdinalIgnoreCase)).GroupBy(x => x.a))
+                Console.WriteLine($"  WARNING: {g.Count()} overlay file(s) are also in {g.Key}, which is not being packed; that copy stays (e.g. {g.First().f.Path})");
+            if (overlay.Files.Values.Any(f => f.Owners.Count == 0) && !names.Contains(newInto, StringComparer.OrdinalIgnoreCase))
+                Console.WriteLine($"  WARNING: new files go into {newInto}, which is not being packed; they are skipped");
+        }
+
         Directory.CreateDirectory(dst);
-        foreach (var name in names) Repack(src, dst, name, mode, tight, compare);
+        foreach (var name in names) Repack(src, dst, name, mode, tight, compare, overlay,
+                                           string.Equals(name, newInto, StringComparison.OrdinalIgnoreCase));
         return 0;
     }
 
+    sealed class OverlayFile { public string Path, FullPath; public uint Hash; public List<string> Owners = new List<string>(); public bool Used; }
+
+    // The overlay's loose files by path hash; Owners = the source archives that hold that hash (none = new file).
+    // windy_city_cache's entries are all in windy_city too, so a file is often replaced in both.
+    sealed class Overlay
+    {
+        public Dictionary<uint, OverlayFile> Files = new Dictionary<uint, OverlayFile>();
+
+        public static Overlay Load(string dir, string srcDir)
+        {
+            var o = new Overlay();
+            string root = Path.GetFullPath(dir).TrimEnd('\\') + "\\";
+            bool ok = true;
+            foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            {
+                string rel = path.Substring(root.Length);
+                uint hash;
+                if (rel.StartsWith(@"__UNKNOWN\", StringComparison.OrdinalIgnoreCase))
+                {
+                    string stem = Path.GetFileNameWithoutExtension(rel);
+                    if (!uint.TryParse(stem, System.Globalization.NumberStyles.HexNumber, null, out hash) || stem.Length != 8)
+                    {
+                        Console.Error.WriteLine($"overlay: {rel} is under __UNKNOWN but its name is not an 8-digit hex hash");
+                        ok = false;
+                        continue;
+                    }
+                }
+                else hash = Gibbed.Disrupt.FileFormats.ProjectHelpers.Hasher(rel.Replace('/', '\\').ToLowerInvariant());
+                if (o.Files.TryGetValue(hash, out var dup))
+                {
+                    Console.Error.WriteLine($"overlay: {rel} and {dup.Path} have the same hash {hash:X8}");
+                    ok = false;
+                    continue;
+                }
+                o.Files[hash] = new OverlayFile { Path = rel, FullPath = path, Hash = hash };
+            }
+            if (!ok) return null;
+
+            // Which archive each file replaces: every v8 FAT in the source folder counts, packed or not.
+            foreach (var fatPath in Directory.GetFiles(srcDir, "*.fat"))
+            {
+                string archive = Path.GetFileNameWithoutExtension(fatPath);
+                byte[] fat = File.ReadAllBytes(fatPath);
+                if (BitConverter.ToUInt32(fat, 0) != 0x46415433 || BitConverter.ToUInt32(fat, 4) != 8) continue;
+                foreach (var e in ReadEntries(fat, archive))
+                    if (o.Files.TryGetValue(e[0], out var f)) f.Owners.Add(archive);
+            }
+            int replacing = o.Files.Values.Count(f => f.Owners.Count > 0);
+            Console.WriteLine($"overlay {dir}: {o.Files.Count} files, {replacing} replace existing entries, {o.Files.Count - replacing} new");
+            return o;
+        }
+    }
+
+    // Stored form of an overlay file: XMemCompress framed like `settings` (an original entry's stored bytes),
+    // or uncompressed when there are no settings, compression does not help, or keepRaw is set.
+    static byte[] PackOverlayFile(byte[] raw, byte[] settings, bool keepRaw, out uint scheme, string path)
+    {
+        scheme = 0;
+        if (keepRaw || settings == null || raw.Length == 0) return raw;
+        byte[] packed = XMemEncode(raw, settings);
+        if (!SafeEquals(() => XMemDecode(packed, raw.Length), raw))
+            throw new InvalidDataException($"overlay {path}: XMemCompress output does not decode back");
+        if (packed.Length >= raw.Length) return raw;
+        scheme = 3;
+        return packed;
+    }
+
     static long EntryOffset(uint[] e) => ((long)e[3] << 3) | ((e[2] >> 29) & 7);
+
+    // Appends an entry's stored bytes (16-aligned unless tight) and points its FAT fields at them.
+    static void WriteEntryData(Stream dat, uint[] e, byte[] data, bool tight)
+    {
+        if (!tight)
+        {
+            long pad = (-dat.Position) & (Align - 1);
+            if (pad > 0) dat.Write(new byte[pad], 0, (int)pad);
+        }
+        long off = dat.Position;
+        dat.Write(data, 0, data.Length);
+        e[2] = ((uint)data.Length & 0x1FFFFFFF) | ((uint)(off & 7) << 29);
+        e[3] = (uint)(off >> 3);
+    }
 
     static uint[][] ReadEntries(byte[] fat, string name)
     {
@@ -78,7 +186,8 @@ internal static class Program
         return entries;
     }
 
-    static void Repack(string srcDir, string dstDir, string name, string mode, bool tight, bool compare)
+    static void Repack(string srcDir, string dstDir, string name, string mode, bool tight, bool compare,
+                       Overlay overlay, bool addNew)
     {
         byte[] fat = File.ReadAllBytes(Path.Combine(srcDir, name + ".fat"));
         var entries = ReadEntries(fat, name);
@@ -88,10 +197,12 @@ internal static class Program
         string outDat = Path.Combine(dstDir, name + ".dat");
         string outFat = Path.Combine(dstDir, name + ".fat");
         var order = Enumerable.Range(0, count).OrderBy(i => EntryOffset(entries[i])).ToArray();
-        int recompressed = 0, verifyFail = 0, identical = 0, compressedTotal = 0;
+        int recompressed = 0, verifyFail = 0, identical = 0, compressedTotal = 0, replaced = 0;
         long origStored = 0, newStored = 0;
         var failSamples = new List<string>();
         var diffSamples = new List<string>();
+        var added = new List<uint[]>();
+        byte[] settings = null; // the first scheme-3 entry's stored bytes: XMemCompress settings for new files
 
         using (var srcDat = File.OpenRead(Path.Combine(srcDir, name + ".dat")))
         using (var dat = File.Create(outDat + ".tmp"))
@@ -106,8 +217,18 @@ internal static class Program
                 srcDat.Position = EntryOffset(e);
                 ReadExactly(srcDat, orig);
                 byte[] data = orig;
+                if (scheme == 3 && settings == null) settings = orig;
 
-                if (scheme == 3)
+                if (overlay != null && overlay.Files.TryGetValue(e[0], out var of) &&
+                    of.Owners.Contains(name, StringComparer.OrdinalIgnoreCase))
+                {
+                    byte[] raw = File.ReadAllBytes(of.FullPath);
+                    data = PackOverlayFile(raw, scheme == 3 ? orig : null, scheme == 0, out uint newScheme, of.Path);
+                    e[1] = newScheme == 0 ? 0u : ((uint)raw.Length << 3) | newScheme;
+                    of.Used = true;
+                    replaced++;
+                }
+                else if (scheme == 3)
                 {
                     if (compressedTotal == Limit) break;
                     compressedTotal++;
@@ -133,32 +254,45 @@ internal static class Program
                     }
                 }
 
-                if (!tight)
-                {
-                    long pad = (-dat.Position) & (Align - 1);
-                    if (pad > 0) dat.Write(new byte[pad], 0, (int)pad);
-                }
-                long off = dat.Position;
-                dat.Write(data, 0, data.Length);
-                e[2] = ((uint)data.Length & 0x1FFFFFFF) | ((uint)(off & 7) << 29);
-                e[3] = (uint)(off >> 3);
+                WriteEntryData(dat, e, data, tight);
                 if (n % 1000 == 0) Console.WriteLine($"  {name}: {n}/{count}");
             }
+
+            // New overlay files go after the original data, in path order.
+            if (overlay != null && addNew)
+                foreach (var of in overlay.Files.Values.Where(f => f.Owners.Count == 0).OrderBy(f => f.Path, StringComparer.OrdinalIgnoreCase))
+                {
+                    byte[] raw = File.ReadAllBytes(of.FullPath);
+                    byte[] data = PackOverlayFile(raw, settings, false, out uint scheme, of.Path);
+                    var e = new uint[] { of.Hash, scheme == 0 ? 0u : ((uint)raw.Length << 3) | scheme, 0, 0 };
+                    WriteEntryData(dat, e, data, tight);
+                    added.Add(e);
+                    of.Used = true;
+                }
         }
 
+        // The FAT is sorted by hash (as the originals are) and keeps the original header and tail.
+        var all = entries.Concat(added).OrderBy(e => e[0]).ToList();
         using (var f = File.Create(outFat + ".tmp"))
         {
-            f.Write(fat, 0, 0x10);
-            foreach (var e in entries)
+            f.Write(fat, 0, 0xC);
+            f.Write(BitConverter.GetBytes(all.Count), 0, 4);
+            foreach (var e in all)
                 foreach (var v in e) f.Write(BitConverter.GetBytes(v), 0, 4);
             f.Write(fat, tailStart, fat.Length - tailStart);
         }
         Replace(outDat + ".tmp", outDat);
         Replace(outFat + ".tmp", outFat);
 
-        Console.WriteLine($"{name}: {count} entries, mode {mode}, {(tight ? "tight" : "16-aligned")} layout; " +
+        Console.WriteLine($"{name}: {all.Count} entries, mode {mode}, {(tight ? "tight" : "16-aligned")} layout; " +
                           $"{recompressed} recompressed ({origStored:N0} -> {newStored:N0} B stored), " +
                           $"{verifyFail} FAIL the decode check; dat {new FileInfo(outDat).Length:N0} B");
+        if (overlay != null)
+        {
+            Console.WriteLine($"  overlay: {replaced} entries replaced, {added.Count} added");
+            foreach (var of in overlay.Files.Values.Where(f => f.Used && (f.Owners.Count == 0 ? addNew : f.Owners.Contains(name, StringComparer.OrdinalIgnoreCase))))
+                Console.WriteLine($"    {(of.Owners.Count == 0 ? "added   " : "replaced")} {of.Hash:X8} {of.Path}");
+        }
         foreach (var s in failSamples) Console.WriteLine($"  fail: {s}");
         if (compare)
         {

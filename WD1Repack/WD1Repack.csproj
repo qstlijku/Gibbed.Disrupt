@@ -14,5 +14,7 @@
     <!-- Gibbed's XCompression wrapper (Microsoft XMemCompress via XnaNative.dll) = WD1 scheme 3 -->
     <ProjectReference Include="..\XCompression\XCompression.csproj" SetTargetFramework="TargetFramework=net45" />
     <ProjectReference Include="..\Gibbed.IO\Gibbed.IO.csproj" />
+    <!-- ProjectHelpers.Hasher: the WD1 path hash for overlay-mode files -->
+    <ProjectReference Include="..\Gibbed.Disrupt.FileFormats\Gibbed.Disrupt.FileFormats.csproj" />
   </ItemGroup>
 </Project>
